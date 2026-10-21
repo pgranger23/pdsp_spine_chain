@@ -1,0 +1,94 @@
+#!/bin/bash
+#
+# Stage 1: pandora reco2 -> LArCV (supera).  Output: <base>_larcv.root
+# Optional (Topology B): also produce <base>_caf.root in the same job when
+# MAKE_CAF=1 and CAF_FCL is provided.
+#
+# Env in:  FCL_FILE (supera fcl, full path in the uploaded cvmfs tar),
+#          DUNE_VERSION, DUNE_QUALIFIER, NUM_EVENTS,
+#          [MAKE_CAF, CAF_FCL, CAF_DUNE_VERSION, CAF_DUNE_QUALIFIER]  (Topology B)
+# Output patterns (set on the stage):
+#          --output-pattern-next-stage '*_larcv.root:larcv'
+#          [--output-pattern '*_caf.root:<cafdataset>'   for Topology B]
+
+FCL_FILE=${FCL_FILE:?set FCL_FILE to the supera fcl}
+DUNE_VERSION=${DUNE_VERSION:-v10_20_08d00}
+DUNE_QUALIFIER=${DUNE_QUALIFIER:-e26:prof}
+LOG_LINES=${LOG_LINES:-1000}
+
+if [ "$NUM_EVENTS" != "" ] ; then events_option="-n $NUM_EVENTS" ; fi
+
+# --- get an unprocessed input file for this stage ---------------------------
+did_pfn_rse=`$JUSTIN_PATH/justin-get-file`
+if [ "$did_pfn_rse" = "" ] ; then
+  echo "Nothing to process - exit jobscript"
+  exit 0
+fi
+pfn=`echo $did_pfn_rse | cut -f2 -d' '`
+did=`echo $did_pfn_rse | cut -f1 -d' '`
+echo "Input PFN = $pfn"
+echo "Input DID = $did"
+
+# --- environment ------------------------------------------------------------
+source /cvmfs/dune.opensciencegrid.org/products/dune/setup_dune.sh
+export PRODUCTS=/cvmfs/dune.opensciencegrid.org/products/dune/testproducts:${PRODUCTS}
+setup dunesw "$DUNE_VERSION" -q "$DUNE_QUALIFIER"
+export INPUT_TAR_DIR_LOCAL=${CODE_TAR_DIR_LOCAL}
+if [ ! -z "$CODE_TAR_DIR_LOCAL" ]; then
+  echo "Using custom sources from $CODE_TAR_DIR_LOCAL"
+  source ${CODE_TAR_DIR_LOCAL}/*/localProducts*/setup-grid
+  mrbslp
+fi
+
+# --- deterministic base name from the input file ----------------------------
+Ffname=`echo $pfn | awk -F/ '{print $NF}'`
+base=`echo $Ffname | awk -F. '{print $1}'`      # <base> = reco2 stem
+now=$(date -u +"%Y-%m-%dT_%H%M%SZ")
+
+FCLFOLDER=$(dirname $FCL_FILE)
+export FHICL_FILE_PATH=$FCLFOLDER:${FHICL_FILE_PATH}
+
+# --- node diagnostics (cluster3d CPU time varies a lot between sites) -------
+echo "host=$(hostname) site=${GLIDEIN_DUNESite:-?} nproc=$(nproc) load=$(cut -d' ' -f1-3 /proc/loadavg)"
+grep -m1 "model name" /proc/cpuinfo
+cat /sys/fs/cgroup/cpu.max 2>/dev/null
+
+# --- run supera -> larcv ----------------------------------------------------
+# pipefail so the subshell exit reflects lar's failure, not tail's success
+(
+  set -o pipefail
+  export LD_PRELOAD=${XROOTD_LIB}/libXrdPosixPreload.so
+  lar -c $FCL_FILE $events_option "$pfn" 2>&1 | tail -n "$LOG_LINES" > ${base}_larcv_${now}.log
+)
+larExit=$?
+echo "supera lar exit code $larExit  [$(date -u +%T)] load=$(cut -d' ' -f1-3 /proc/loadavg)"
+tail -50 ${base}_larcv_${now}.log
+
+if [ $larExit -ne 0 ] ; then
+  jobscriptExit=$larExit
+else
+  # supera fcls write larcv.root / larcv_*.root -> normalise to <base>_larcv.root
+  larcv_out=$(ls larcv*.root 2>/dev/null | head -1)
+  if [ -z "$larcv_out" ]; then
+    echo "ERROR: no larcv output produced"; jobscriptExit=1
+  else
+    # unique per-job name (timestamp) so retries don't collide on output upload
+    mv "$larcv_out" ${base}_larcv_${now}.root
+    echo "$pfn" > justin-processed-pfns.txt
+    jobscriptExit=0
+  fi
+fi
+
+# --- Topology B: optionally also make the CAF in the same job ---------------
+if [ "$MAKE_CAF" = "1" ] && [ $jobscriptExit -eq 0 ]; then
+  echo "MAKE_CAF=1 : producing CAF in the same stage"
+  ( source /cvmfs/dune.opensciencegrid.org/products/dune/setup_dune.sh
+    setup dunesw "${CAF_DUNE_VERSION:-$DUNE_VERSION}" -q "${CAF_DUNE_QUALIFIER:-$DUNE_QUALIFIER}"
+    lar -c "${CAF_FCL:?set CAF_FCL for MAKE_CAF}" $events_option "$pfn" 2>&1 \
+        | tail -n "$LOG_LINES" > ${base}_caf_${now}.log )
+  if [ -f caf.root ]; then mv caf.root ${base}_caf.root ; fi
+fi
+
+ls -lRS
+tar zcf `echo "$JUSTIN_JOBSUB_ID.logs.tgz" | sed 's/@/_/g'` *.log
+exit $jobscriptExit

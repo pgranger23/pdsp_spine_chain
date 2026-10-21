@@ -1,0 +1,7 @@
+# fetched/built by ./setup_deps.sh
+deps/
+# built by justin/submit_pdsp_chain.sh before upload to RCDS
+tars/
+# local test areas and logs
+test*/
+*.log

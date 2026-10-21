@@ -1,0 +1,59 @@
+# ProtoDUNE-SP: reco1 (gaushit) -> cluster3d -> supera (data-mode larcv) for SPINE
+# full_chain_260906. Mirrors Nived's training chain (spine_workshop/pdsp):
+#   cluster3d as in his pdsp_mpvmpr_tune_reco.root (Mar 2026): standard_cluster3d
+#   parameters on gaushit with the DUNE snippet Hit3D builder, run through the
+#   dunereco Cluster3DDUNE module class; then LArSoftSuperaDriver with the data
+#   supera config (no truth products needed).
+#   NB: the larreco Cluster3D class (his Feb test file) writes chi2 = -1000 for
+#   most space points; chi2 is a deghosting input of full_chain_260906 and with
+#   those values deghosting keeps ~10x fewer points.
+#include "services_dune.fcl"
+#include "cluster3dalgorithms_dune.fcl"
+#include "cluster_dune.fcl"
+#include "protodune_dataprep_tools.fcl"
+
+process_name: SuperaPDSP
+
+services:
+{
+  TimeTracker:           @local::dune_time_tracker
+  MemoryTracker:         @local::dune_memory_tracker
+  RandomNumberGenerator: {}
+  IFDH:                  {}
+  message:               @local::dune_message_services_prod
+                         @table::protodune_reco_services
+}
+services.DetectorPropertiesService:    @local::protodunesp_detproperties
+services.DetectorPropertiesService.GetHVDriftfromSamweb:           false
+services.DetectorPropertiesService.GetReadOutWindowSizefromSamweb: false
+services.DetectorPropertiesService.UseRunDependentTemperature:     false
+
+source: { module_type: RootInput  maxEvents: -1 }
+
+physics:
+{
+  producers:
+  {
+    cluster3d: @local::standard_cluster3d
+  }
+  analyzers:
+  {
+    supera:
+    {
+      module_type:       "LArSoftSuperaDriver"
+      supera_params:     "supera_pdsp_data.fcl"
+      out_filename:      "larcv.root"
+      unique_filename:   false
+      stream:            "data"
+      StrictDataLoading: false
+    }
+  }
+  reco:          [ cluster3d ]
+  ana:           [ supera ]
+  trigger_paths: [ reco ]
+  end_paths:     [ ana ]
+}
+
+physics.producers.cluster3d.HitFinderModuleLabel: ["gaushit"]
+physics.producers.cluster3d.Hit3DBuilderAlg:      @local::standard_snippethit3dbuilderDUNE
+physics.producers.cluster3d.module_type:          "Cluster3DDUNE"

@@ -1,0 +1,13 @@
+# Auto-generated composite configuration
+# Base: infer/protodune-sp/full_chain_260906.yaml
+# Modifiers: data
+
+__meta__:
+  date: '2026-09-06'
+  description: Auto-generated composite configuration based on full_chain_260906.yaml
+  kind: bundle
+  version: '260906'
+
+include:
+  - infer/protodune-sp/full_chain_260906.yaml
+  - infer/protodune-sp/modifier/data/mod_data_260906.yaml

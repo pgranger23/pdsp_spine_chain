@@ -1,0 +1,117 @@
+#!/bin/bash
+#
+# CAF + merge stage (ykermaid's sketched "stage 4"): retrieve the ART/ROOT
+# pandora file and the SPINE h5 for the same event set, make the CAF, and merge
+# the SPINE reco into it -> merged CAF (Pandora + SPINE).
+#
+# Input : <X>_offline_larcv_spine.h5   (next-stage file from the SPINE stage)
+# Fetch : <X>_offline.root             (pandora ART/ROOT, registered by reco stage)
+# Output: <X>_offline_merged.caf.root
+#
+# Env in (set on the stage):
+#   CAF_MODE       make | fetch   (default make)
+#   PANDORA_DATASET  scope:name of the reco stage's *_offline.root dataset (make/fetch pandora)
+#   CAF_DATASET      scope:name of a pre-made *_caf.root dataset (CAF_MODE=fetch)
+#   CAF_FCL          CAFMaker fcl [CAF_MODE=make]. A standard dunesw fcl name
+#                    (e.g. standard_cafmaker_dune10kt_1x2x6_geov5.fcl, found on
+#                    FHICL_FILE_PATH after dunesw setup) or a full path.
+#   DUNE_VERSION, DUNE_QUALIFIER   dunesw for CAFMaker                    [CAF_MODE=make]
+#   CODE_TAR_DIR_LOCAL   cvmfs dir with dune_ml_cafmaker/{build,hdf5_lib} (duneanaobj from dunesw)
+#   MERGE_BIN      merge_sources_data (default; h5 without truth, e.g. SPINE run
+#                  with the "data" modifier) | merge_sources_simulation
+#   MERGE_DUNE_QUALIFIER (default e26:prof)
+# Stage output pattern:
+#   --output-pattern '*_merged.caf.root:merged-caf'
+
+set -o pipefail
+now=$(date -u +"%Y-%m-%dT_%H%M%SZ")
+CAF_MODE=${CAF_MODE:-make}
+
+source /cvmfs/dune.opensciencegrid.org/products/dune/setup_dune.sh
+
+DID_PFN_RSE=`$JUSTIN_PATH/justin-get-file`
+if [ "${DID_PFN_RSE}" == "" ] ; then echo "Nothing to process"; exit 0; fi
+h5_pfn=`echo ${DID_PFN_RSE} | cut -f2 -d' '`
+echo "Input hdf5 pfn: ${h5_pfn}"
+
+# --- derive the pairing base ------------------------------------------------
+# larcv/h5 names are <reco2stem>_larcv_<TS>[_spine].h5 (timestamp for uniqueness).
+# Strip everything from the first _larcv_ to recover the reco2 stem robustly,
+# independent of the timestamp.
+h5name=`echo $h5_pfn | awk -F/ '{print $NF}'`      # <reco2stem>_larcv_<TS>_spine.h5
+pandora_base=${h5name%%_larcv_*}                   # <reco2stem>
+pandora_name=${pandora_base}.root
+echo "pandora file to retrieve: ${pandora_name}"
+
+# fetch the h5 locally
+local_h5=$h5name
+xrdcp -f "$h5_pfn" "$local_h5" || gfal-copy -f "$h5_pfn" "$local_h5" || { echo "h5 fetch failed"; exit 1; }
+
+# rucio v38 needs python 3.9 (else "No module named 'dataclasses'"); set it up
+# BEFORE rucio, per the DUNE rucio docs. dunesw is set up later for lar/merge.
+setup python v3_9_15 >/dev/null 2>&1
+setup metacat >/dev/null 2>&1; setup rucio >/dev/null 2>&1
+# CRUCIAL on the grid: without an account, in-job rucio auth hangs (~40 min ->
+# stalled). justinreadonly is the read-only account used for grid data access.
+export RUCIO_ACCOUNT=${RUCIO_ACCOUNT:-justinreadonly}
+
+# --- obtain the CAF ---------------------------------------------------------
+local_caf=${pandora_base}_caf.root
+if [ "$CAF_MODE" = "fetch" ]; then
+  # a *_caf.root was already produced by a separate CAF workflow
+  caf_scope=${CAF_DATASET%%:*}
+  echo "[$(date -u +%T)] rucio download ${caf_scope}:${local_caf}"
+  timeout 1800 rucio download "${caf_scope}:${local_caf}" --dir . || { echo "CAF download failed"; exit 1; }
+  local_caf=$(find . -name "${local_caf}" | head -1)
+else
+  # CAF_MODE=make : resolve the pandora replica PFN (metadata, fast) and STREAM it
+  # into CAFMaker over xrootd (as stage 1 does) -- avoids a heavy/auth-fragile
+  # in-job `rucio download` of the multi-GB ART file.
+  pan_scope=${PANDORA_DATASET%%:*}
+  echo "[$(date -u +%T)] resolving replica ${pan_scope}:${pandora_name}"
+  # rucio >= 35 renamed list-file-replicas to "replica list file"; try both.
+  replicas=$( (timeout 300 rucio replica list file --pfns "${pan_scope}:${pandora_name}" 2>/dev/null \
+               || timeout 300 rucio list-file-replicas --pfns "${pan_scope}:${pandora_name}" 2>/dev/null) \
+              | grep -E '^root://')
+  pan_pfn=$(echo "$replicas" | grep -m1 -E 'fndca|fnal' || echo "$replicas" | head -1)
+  echo "[$(date -u +%T)] pandora PFN = ${pan_pfn:-<none>}"
+  [ -n "$pan_pfn" ] || { echo "could not resolve pandora PFN"; exit 1; }
+
+  setup dunesw "${DUNE_VERSION:?}" -q "${DUNE_QUALIFIER:-e26:prof}"
+  FCLFOLDER=$(dirname ${CAF_FCL:?}); export FHICL_FILE_PATH=$FCLFOLDER:${FHICL_FILE_PATH}
+  echo "[$(date -u +%T)] CAFMaker (streaming pandora) ..."
+  ( export LD_PRELOAD=${XROOTD_LIB}/libXrdPosixPreload.so
+    lar -c "$CAF_FCL" -n -1 "$pan_pfn" ) 2>&1 | tail -n 1000 > ${pandora_base}_caf_${now}.log
+  [ -f caf.root ] && mv caf.root "$local_caf"
+  [ -s "$local_caf" ] || { echo "CAFMaker produced no caf.root"; cat ${pandora_base}_caf_${now}.log; exit 1; }
+fi
+
+# --- merge the SPINE h5 into the CAF ---------------------------------------
+MERGE_DIR=${CODE_TAR_DIR_LOCAL:?merge code tar not provided}/dune_ml_cafmaker
+# ROOT comes from the dunesw set up above (make mode) or set it up for fetch mode.
+command -v root >/dev/null 2>&1 || setup dunesw "${DUNE_VERSION:?}" -q "${DUNE_QUALIFIER:-e26:prof}"
+# The binary's RPATH hard-codes the local /exp build path, absent on the worker
+# (code is relocated to cvmfs), so LD_LIBRARY_PATH must cover the packaged dirs:
+#   build/                    -> libdlp_*.so + merge_sources_{data,simulation}
+#   hdf5_lib/hdf5_install/lib -> libhdf5_cpp.so
+# duneanaobj and its ROOT dictionary come from the dunesw setup above, so they
+# are NOT packed: the merge tool must be built against the duneanaobj that
+# dunesw ${DUNE_VERSION} bundles (v03_16_00 for v10_26_00d04).
+export LD_LIBRARY_PATH=$MERGE_DIR/build:$MERGE_DIR/hdf5_lib/hdf5_install/lib:${LD_LIBRARY_PATH}
+
+out_caf=${pandora_base}_merged_${now}.caf.root
+echo "Merging CAF=$local_caf  H5=$local_h5  ->  $out_caf"
+$MERGE_DIR/build/${MERGE_BIN:-merge_sources_data} "$out_caf" "$local_caf" "$local_h5" \
+    2>&1 | tee ${pandora_base}_merge_${now}.log
+mergeExit=${PIPESTATUS[0]}
+
+if [ $mergeExit -eq 0 ] && [ -s "$out_caf" ]; then
+  echo "$h5_pfn" > justin-processed-pfns.txt
+  jobscriptExit=0
+else
+  echo "merge failed"; jobscriptExit=${mergeExit:-1}
+fi
+
+ls -lRS
+tar zcf `echo "$JUSTIN_JOBSUB_ID.logs.tgz" | sed 's/@/_/g'` *.log 2>/dev/null
+exit $jobscriptExit

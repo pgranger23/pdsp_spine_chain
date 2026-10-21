@@ -1,0 +1,95 @@
+#!/bin/bash
+#
+# SPINE inference stage for SPINE >= 1.4 configs (spine-prod bundles), e.g.
+# ProtoDUNE-SP full_chain_260906 + "data" modifier.
+#
+# The cvmfs image (dunescience/machinelearning:spine-latest) ships SPINE 1.3.0;
+# 1.4 configs need SPINE >= 1.4, so we run the SPINE 1.4.0 *source* (pure python)
+# from the uploaded tar on top of the image's torch/MinkowskiEngine/larcv/ROOT.
+#
+# Input : <X>_larcv_<TS>.root           (next-stage file from the supera stage)
+# Output: <X>_larcv_<TS>_spine.h5       (next stage pairs it back to <X>.root)
+#
+# Env in (set on the stage):
+#   SPINE14_DIR  = justin-cvmfs-upload of spine14.tar, containing
+#                  spine14/src (SPINE source), spine14/spine-prod/config,
+#                  spine14/<composite>.yaml
+#   SPINE_CFG    = config file name inside $SPINE14_DIR/spine14 (composite yaml,
+#                  whose includes resolve against SPINE_CONFIG_PATH)
+#   WEIGHTS_DIR  = justin-cvmfs-upload of the weights tar: the .ckpt named with
+#                  SPINE's url-hash cache filename, used as SPINE_CACHE_DIR so no
+#                  job downloads from SLAC
+#   SPINE_DEVICE = cpu (default) | gpu
+#   SPINE_THREADS (cpu only; default $JUSTIN_PROCESSORS or 1)
+#   SPINE_NUM_WORKERS (default 0: data loading in the main process; measured
+#                     peak RSS 3.8 GB vs 5.5 GB with 1 worker, same speed)
+# Stage output pattern:
+#   --output-pattern-next-stage '*_spine.h5:spine'
+
+set -o pipefail
+now=$(date -u +"%Y-%m-%dT_%H%M%SZ")
+SPINE_DEVICE=${SPINE_DEVICE:-cpu}
+SPINE_IMAGE=${SPINE_IMAGE:-/cvmfs/singularity.opensciencegrid.org/dunescience/machinelearning:spine-latest}
+
+DID_PFN_RSE=`$JUSTIN_PATH/justin-get-file`
+if [ "${DID_PFN_RSE}" == "" ] ; then echo "Nothing to process"; exit 0; fi
+pfn=`echo ${DID_PFN_RSE} | cut -f2 -d' '`
+echo "Input larcv pfn: ${pfn}"
+
+Ffname=`echo $pfn | awk -F/ '{print $NF}'`
+larcv_base=${Ffname%.root}
+out_h5=${larcv_base}_spine.h5
+
+# Copy the larcv locally (a few hundred MB) rather than streaming it: the SPINE
+# loader opens the file with plain ROOT, and a local file avoids token/xrootd
+# handling inside the container.
+echo "[$(date -u +%T)] fetching larcv"
+xrdcp -f --retry 3 "$pfn" "$PWD/$Ffname" || { echo "larcv fetch failed"; exit 1; }
+ls -l "$PWD/$Ffname"
+
+if [ "$SPINE_DEVICE" = "gpu" ]; then
+  NV_FLAG="--nv"; WS=1; NTHR=1
+  echo "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"; nvidia-smi || echo "WARN: no nvidia-smi"
+else
+  NV_FLAG=""; WS=0; NTHR=${SPINE_THREADS:-${JUSTIN_PROCESSORS:-1}}
+fi
+echo "SPINE_DEVICE=$SPINE_DEVICE world_size=$WS threads=$NTHR"
+
+S14=${SPINE14_DIR:?}/spine14
+# Unset any bind list inherited from the job's own container (a nested /opt bind
+# would hide the image's /opt, where ROOT/larcv/setup.sh live).
+env -u APPTAINER_BIND -u SINGULARITY_BIND \
+apptainer exec ${NV_FLAG} -B $PWD -B /cvmfs \
+  --env S14=${S14} --env SPINE_CFG=${SPINE_CFG:?} --env IN=$PWD/$Ffname --env OUT=$PWD/$out_h5 \
+  --env WEIGHTS_DIR=${WEIGHTS_DIR:-} --env WS=$WS --env NTHR=$NTHR \
+  --env NW=${SPINE_NUM_WORKERS:-0} --env JOBDIR=$PWD \
+  "${SPINE_IMAGE}" \
+  bash -c '
+     set -eo pipefail
+     source /opt/spine/setup.sh
+     export PYTHONPATH=${S14}/src:${PYTHONPATH}
+     export SPINE_CONFIG_PATH=${S14}/spine-prod/config
+     export SPINE_PROD_BASEDIR=${S14}/spine-prod SPINE_PROD_CONFIGURED=1
+     export SPINE_CACHE_DIR=${WEIGHTS_DIR:-$JOBDIR/weights}
+     export OMP_NUM_THREADS=$NTHR MKL_NUM_THREADS=$NTHR NUMBA_NUM_THREADS=$NTHR
+     [ "$WS" != 0 ] && export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+     cd $JOBDIR
+     python3 -m spine.bin.cli --version
+     python3 -m spine.bin.cli -c ${S14}/${SPINE_CFG} -s ${IN} --output ${OUT} \
+         --world-size ${WS} --batch-size 1 --num-workers ${NW} --log-dir $JOBDIR/spine_logs
+  ' 2>&1 | tee ${larcv_base}_spine_${now}.log
+spineExit=${PIPESTATUS[0]}
+echo "spine exit code $spineExit"
+rm -f "$PWD/$Ffname"
+ls -lS
+
+if [ $spineExit -eq 0 ] && [ -s "$out_h5" ]; then
+  echo "$pfn" > justin-processed-pfns.txt
+  jobscriptExit=0
+else
+  echo "SPINE failed or produced no hdf5"; jobscriptExit=${spineExit:-1}
+  [ $jobscriptExit -eq 0 ] && jobscriptExit=1
+fi
+
+tar zcf `echo "$JUSTIN_JOBSUB_ID.logs.tgz" | sed 's/@/_/g'` *.log spine_logs 2>/dev/null
+exit $jobscriptExit

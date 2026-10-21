@@ -1,0 +1,4 @@
+#include "run_supera_pdsp_data.fcl"
+# Reference variant only: larreco Cluster3D class (as in Nived's Feb-2026 test
+# file). Gives chi2 = -1000 sentinels -> poor deghosting with full_chain_260906.
+physics.producers.cluster3d.module_type: "Cluster3D"
